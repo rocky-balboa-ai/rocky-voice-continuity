@@ -9,6 +9,8 @@ os.chdir(os.path.dirname(os.path.abspath(__file__)))
 OPENCLAW_URL = 'http://127.0.0.1:18789/v1/chat/completions'
 OPENCLAW_TOKEN = os.environ.get('OPENCLAW_TOKEN', '590938dd476d7937133e9f00cb7765a0')
 MAX_BODY = 1_000_000  # 1MB
+VOICE_SUMMARY_PATH = os.environ.get('VOICE_SUMMARY_PATH', '/Users/rockybalboa/clawd/memory/voice-session-summary.md')
+MAX_SUMMARY_CHARS = 2000
 ALLOWED_ORIGINS = {
     'https://rockys-virtual-machine.tail6a22a4.ts.net:8888',
     'https://localhost:8888',
@@ -45,9 +47,40 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if self.path == '/health':
             self.send_json(200, {"status": "ok"})
             return
+        if self.path == '/api/voice-context':
+            return self._handle_voice_context_get()
         super().do_GET()
 
+    def _handle_voice_context_get(self):
+        """Return the voice session summary for context injection."""
+        try:
+            if os.path.exists(VOICE_SUMMARY_PATH):
+                with open(VOICE_SUMMARY_PATH, 'r') as f:
+                    content = f.read()
+                # Strip YAML frontmatter
+                if content.startswith('---'):
+                    parts = content.split('---', 2)
+                    if len(parts) >= 3:
+                        content = parts[2].strip()
+                # Extract updated timestamp from frontmatter
+                updated = None
+                if os.path.exists(VOICE_SUMMARY_PATH):
+                    import re
+                    with open(VOICE_SUMMARY_PATH, 'r') as f:
+                        raw = f.read()
+                    m = re.search(r'updated:\s*(.+)', raw)
+                    if m and m.group(1).strip() != 'null':
+                        updated = m.group(1).strip()
+                self.send_json(200, {"summary": content[:MAX_SUMMARY_CHARS], "updated": updated})
+            else:
+                self.send_json(200, {"summary": "", "updated": None})
+        except Exception as e:
+            log.error(f"voice-context GET error: {e}")
+            self.send_json(200, {"summary": "", "updated": None})
+
     def do_POST(self):
+        if self.path == '/api/voice-context/update':
+            return self._handle_voice_context_update()
         if self.path == '/api/rocky':
             # Validate content length
             content_len = int(self.headers.get('Content-Length', 0))
@@ -113,6 +146,83 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return
 
         self.send_json(404, {"error": "Not found"})
+
+    def _handle_voice_context_update(self):
+        """Receive session transcript and ask OpenClaw to update the summary."""
+        content_len = int(self.headers.get('Content-Length', 0))
+        if content_len == 0 or content_len > MAX_BODY:
+            self.send_json(400, {"error": "Invalid body size"})
+            return
+
+        try:
+            body = self.rfile.read(content_len)
+            data = json.loads(body)
+        except (json.JSONDecodeError, Exception) as e:
+            self.send_json(400, {"error": f"Invalid JSON: {e}"})
+            return
+
+        transcript = data.get('transcript', '').strip()
+        if not transcript:
+            self.send_json(400, {"error": "Missing 'transcript' field"})
+            return
+
+        # Read existing summary
+        existing_summary = ''
+        try:
+            if os.path.exists(VOICE_SUMMARY_PATH):
+                with open(VOICE_SUMMARY_PATH, 'r') as f:
+                    existing_summary = f.read()
+        except Exception:
+            pass
+
+        # Ask OpenClaw to generate an updated summary
+        update_prompt = (
+            f"You are maintaining a rolling voice session summary for Rocky Voice Widget.\n\n"
+            f"EXISTING SUMMARY:\n{existing_summary}\n\n"
+            f"NEW SESSION TRANSCRIPT:\n{transcript}\n\n"
+            f"Write an updated summary that:\n"
+            f"1. Keeps the most relevant context from the last 3-5 sessions\n"
+            f"2. Highlights key topics discussed, decisions made, and open threads\n"
+            f"3. Is max 500 words — concise and useful for context injection\n"
+            f"4. Uses YAML frontmatter with type: voice-session-summary and updated: <current ISO timestamp>\n"
+            f"5. Drops old/stale context that's no longer relevant\n\n"
+            f"Output ONLY the updated markdown file content, nothing else."
+        )
+
+        payload = json.dumps({
+            "model": "openclaw:main",
+            "messages": [
+                {"role": "system", "content": "You update voice session summaries. Output only the file content."},
+                {"role": "user", "content": update_prompt}
+            ],
+            "user": "rocky-voice-summary-updater"
+        }).encode()
+
+        req = urllib.request.Request(
+            OPENCLAW_URL,
+            data=payload,
+            headers={
+                'Content-Type': 'application/json',
+                'Authorization': f'Bearer {OPENCLAW_TOKEN}',
+                'x-openclaw-agent-id': 'main',
+            }
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                result = json.loads(resp.read())
+            new_summary = result['choices'][0]['message']['content']
+
+            # Write updated summary
+            with open(VOICE_SUMMARY_PATH, 'w') as f:
+                f.write(new_summary)
+
+            log.info(f"Voice summary updated ({len(new_summary)} chars)")
+            self.send_json(200, {"status": "updated", "length": len(new_summary)})
+
+        except Exception as e:
+            log.error(f"voice-context update error: {e}")
+            self.send_json(502, {"error": f"Failed to update summary: {e}"})
 
     def log_message(self, format, *args):
         log.info(f"[{self.command}] {args[0] if args else ''}")
