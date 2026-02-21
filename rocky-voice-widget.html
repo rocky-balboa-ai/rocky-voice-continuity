@@ -351,11 +351,28 @@
       }
     };
     
-    // Cleanup on page unload
+    // Cleanup on page unload — save transcript before closing
     window.addEventListener('beforeunload', () => {
-      if (conversation) {
+      if (isConnected && conversation) {
+        // Use sendBeacon for reliable delivery on tab close
+        const text = collectTranscript();
+        if (text && text.length >= 20) {
+          navigator.sendBeacon(VOICE_CONTEXT_UPDATE_API, 
+            new Blob([JSON.stringify({ transcript: text })], { type: 'application/json' }));
+        }
         conversation.endSession();
         conversation = null;
+      }
+    });
+    
+    // Also handle visibility change (mobile backgrounding, tab switching)
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden' && isConnected) {
+        const text = collectTranscript();
+        if (text && text.length >= 20) {
+          navigator.sendBeacon(VOICE_CONTEXT_UPDATE_API,
+            new Blob([JSON.stringify({ transcript: text })], { type: 'application/json' }));
+        }
       }
     });
   </script>
