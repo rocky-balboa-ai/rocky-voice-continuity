@@ -279,15 +279,9 @@
           clientTools: {
             ask_rocky: askRocky,
           },
-          ...(prevContext ? {
-            overrides: {
-              agent: {
-                prompt: {
-                  prompt: `\n\n[Recent Voice Session Context]\n${prevContext}`
-                }
-              }
-            }
-          } : {}),
+          dynamicVariables: {
+            recent_context: prevContext || 'No previous voice sessions.',
+          },
           onConnect: () => {
             isConnected = true;
             btn.className = 'listening';
